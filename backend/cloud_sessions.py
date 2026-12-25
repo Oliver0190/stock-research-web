@@ -15,6 +15,7 @@ from backend.cloud_job import export_book, read, restore_book, watch_items, writ
 from backend.live_quotes import fetch_quotes
 from backend.market import HK, calendar, instrument, market_context
 from backend.paper import PaperService
+from backend.paper_benchmark import seed_benchmark, update_benchmark
 from backend.paper_watch import pending_symbols
 from backend.service import ResearchService
 from backend.settings import load_config
@@ -163,7 +164,8 @@ def prepare_research(paper, ctx, folder):
 
 
 def changes(view):
-    return (len(view['decisions']), [(o['id'], o['status']) for o in view['orders']],
+    return (view['decisions'][0]['id'] if view['decisions'] else None,
+            [(o['id'], o['status']) for o in view['orders']],
             view['cash_cents'], view['enabled'], view['blocked'], view['generation'])
 
 
@@ -190,8 +192,19 @@ def run_market(journal, market, window, temp):
     paper = PaperService(research, mode='intraday')
     try:
         restore_book(folder, paper)
+        before = paper.snapshot()
+        if 'benchmark' not in before and initial.get('benchmark_seed'):
+            seed_benchmark(paper, initial['benchmark_seed'])
+        if before['blocked']:
+            approvals = initial.get('confirmed_dividends', {})
+            pending = before.get('pending_actions', {})
+            if not pending or pending.keys() <= approvals.keys():
+                through = market_context(paper.clock(), market)['expected_session']
+                paper.recover_dividends(through, approvals)
         if apply_control(paper, initial):
             journal.save(paper, '追加虚拟资金已入账')
+        if before['blocked']:
+            journal.save(paper, '公司行动待核对' if paper.snapshot()['blocked'] else '公司行动已核对')
         now = paper.clock()
         ctx = market_context(now, market)
         if not paper.snapshot()['enabled']:
@@ -209,6 +222,8 @@ def run_market(journal, market, window, temp):
         elif window == 'auto':
             window = scheduled_window(now, market) or 'check'
         if window in {'check','close'}:
+            if window == 'check' or ctx['phase'] == 'holiday':
+                update_benchmark(paper, {})
             if window == 'close' and ctx['phase'] != 'closing':
                 journal.save(paper, '等待下一交易时段')
                 return

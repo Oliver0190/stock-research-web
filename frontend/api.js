@@ -12,6 +12,9 @@ export async function request(path, options = {}) {
 
 export const api = {
   paper: (market = 'HK') => request(`/paper?market=${market}`),
+  confirmDividend: (key, amount, market) => request(`/paper/dividend?market=${market}`, {
+    method:'POST', body:JSON.stringify({key, amount_cents:amount}), signal:AbortSignal.timeout(35000),
+  }),
   paperControl: (enabled, market = 'HK') => request(`/paper/control?market=${market}`, {method:'PUT', body:JSON.stringify({enabled})}),
   paperRun: (market = 'HK') => request(`/paper/run?market=${market}`, {method:'POST', body:'{}'}),
   paperSync: market => request(`/paper/sync-watchlist?market=${market}`, {method:'POST', body:'{}'}),

@@ -4,7 +4,7 @@ import math
 from datetime import datetime
 
 from backend.market import calendar
-from backend.paper import contributed_cents, validate_action
+from backend.paper_risk import contributed_cents, reference_price, validate_action
 
 
 HORIZONS = (1, 3, 5)
@@ -13,13 +13,14 @@ HORIZONS = (1, 3, 5)
 def affordable_symbols(state, evidence, market):
     pending = {o['symbol'] for o in state['orders'] if o['status'] == 'pending'}
     return {symbol for symbol, stock in evidence.items()
-            if stock.get('lot', 0) > 0 and stock.get('raw_close', 0) > 0 and symbol not in pending
+            if stock.get('lot', 0) > 0 and (reference_price(stock) or 0) > 0 and symbol not in pending
             and not validate_action({'symbol': symbol, 'side': 'buy', 'quantity': stock['lot']},
                                     state, evidence, market)}
 
 
 def add_watch_review(state, record, affordable, market):
     inspected = {t.get('symbol') for t in record['trace'] if t.get('tool') == 'read_stock'}
+    inspected.update(c['symbol'] for c in record['plan'].get('position_checks', []))
     proposed = {a['symbol'] for a in record['plan']['actions']}
     selected = sorted((inspected & affordable) - proposed)
     if not selected:
@@ -29,7 +30,7 @@ def add_watch_review(state, record, affordable, market):
     candidates = []
     for symbol in selected:
         stock = record['evidence'][symbol]
-        candidates.append({'symbol': symbol, 'name': stock['name'], 'reference': stock['raw_close'],
+        candidates.append({'symbol': symbol, 'name': stock['name'], 'reference': reference_price(stock),
                            'lot': stock['lot'], 'quote_at': stock.get('quote_at'), 'outcomes': {}})
     state.setdefault('watch_reviews', []).append({
         'decision_id': record['id'], 'session': record['session'], 'created_at': record['created_at'],
@@ -40,6 +41,8 @@ def historical_portfolio(state, record):
     """Replay recorded fills through the cutoff, valuing holdings only at saved quotes."""
     cutoff = datetime.fromisoformat(record['created_at'])
     cash, quantities = contributed_cents(state, cutoff), {}
+    cash += sum(event['amount_cents'] for event in state.get('corporate_actions', {}).values()
+                if event['kind'] == 'cash_dividend' and event['ex_date'] < record['created_at'][:10])
     for order in state['orders']:
         if datetime.fromisoformat(order['created_at']) >= cutoff:
             continue
@@ -57,9 +60,9 @@ def historical_portfolio(state, record):
     for symbol, quantity in quantities.items():
         if quantity:
             stock = record['evidence'].get(symbol)
-            if not stock or not stock.get('raw_close') or quantity < 0:
+            if not stock or not reference_price(stock) or quantity < 0:
                 return None
-            positions[symbol] = {'quantity': quantity, 'mark_price': stock['raw_close']}
+            positions[symbol] = {'quantity': quantity, 'mark_price': reference_price(stock)}
     return {'cash_cents': cash, 'positions': positions, 'orders': []}
 
 
@@ -82,7 +85,7 @@ def upgrade_history(state, db, market):
         if len(today) != live.get('attempts'):
             # An older runner used failed attempts as the signal baseline.
             last = today[-1]['evidence'] if today else {}
-            live['baseline'] = {s: d['raw_close'] for s, d in last.items()}
+            live['baseline'] = {s: reference_price(d) for s, d in last.items()}
         live['attempts'] = len(today)
     state['watch_review_version'] = 1
 

@@ -12,7 +12,13 @@ def main():
     symbol, mode = sys.argv[1:3]
     market = sys.argv[4] if len(sys.argv) > 4 else "HK"
     with contextlib.redirect_stdout(sys.stderr):
-        if mode == "paper":
+        if mode == "index":
+            from backend.paper_data import index_closes
+            result = index_closes(market)
+        elif mode == "comparison":
+            from backend.paper_data import comparison_data
+            result = comparison_data(symbol, market)
+        elif mode == "paper":
             from backend.paper_data import execution_data
             result = execution_data(symbol, market)
         elif mode == "lots":

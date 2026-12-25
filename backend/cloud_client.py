@@ -88,6 +88,24 @@ class CloudPaper:
             return None
         return self.call('GET', f'contents/state/{self.market}/decisions/{identifier}.json', raw=True)
 
+    def confirm_dividend(self, key, amount_cents):
+        from backend.paper_dividends import confirmation
+        if not self.sessions:
+            raise ValueError('云端收盘批处理账户暂不支持在线确认。')
+        view = self.call('GET', f'contents/state/{self.market}/view.json', raw=True)
+        event = confirmation(view, key, amount_cents)
+        path = f'contents/control/{self.market}.json'
+        previous = self.call('GET', path)
+        control = json.loads(base64.b64decode(previous['content']))
+        approvals = control.setdefault('confirmed_dividends', {})
+        if approvals.get(key) != event:
+            approvals[key] = event
+            payload = base64.b64encode(json.dumps(control, ensure_ascii=False).encode()).decode()
+            self.call('PUT', path, json={'message': f'Confirm {self.market} paper dividend',
+                      'content': payload, 'sha': previous['sha'], 'branch': 'main'})
+        self.dispatch('run')
+        return True
+
     def dispatch(self, operation, items=None):
         if operation not in {'run','start','pause','sync'}:
             raise ValueError('Invalid operation')

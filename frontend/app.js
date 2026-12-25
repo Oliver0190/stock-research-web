@@ -71,10 +71,10 @@ async function load({ quiet = false, read = false } = {}) {
     data = nextData; stock = nextStock; paper = nextPaper;
     render();
     if (read && stock) {
-      await api.read(stock.symbol, stock.retrieved_at, stock.reports.map(r => r.id), market);
+      const {unread} = await api.read(stock.symbol, stock.retrieved_at, stock.reports.map(r => r.id), market);
       if (token !== revision) return;
       const current = data.stocks.find(s => s.symbol === stock.symbol);
-      if (current && !day) current.unread = 0;
+      if (current && !day) current.unread = unread;
       document.querySelector('#stock-nav').innerHTML = sidebar(data, state.symbol);
     }
   } catch (error) {
@@ -131,6 +131,12 @@ main.addEventListener('click', async event => {
     if (action === 'paper-control') {
       const result = await api.paperControl(value === 'start', market);
       if (result.queued) toast('已提交 GitHub，任务完成后账本会更新。');
+      if (state.market === market) await load();
+    } else if (action === 'paper-dividend') {
+      const entry = paper.pending_actions?.[value];
+      if (!entry || !window.confirm(`确认 ${entry.symbol} 在 ${entry.ex_date} 的税前现金分红 ${(entry.amount_cents / 100).toFixed(2)} ${entry.currency}？将重新核对日线并按原启用状态恢复云端模拟。`)) return;
+      const result = await api.confirmDividend(value, entry.amount_cents, market);
+      toast(result.queued ? '已提交云端核对，结算完成后自动刷新。' : '正在核对分红和历史估值。');
       if (state.market === market) await load();
     } else if (action === 'paper-run') {
       const result = await api.paperRun(market);

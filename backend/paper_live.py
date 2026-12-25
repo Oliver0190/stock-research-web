@@ -6,8 +6,9 @@ import uuid
 
 from backend.live_quotes import fetch_quotes
 from backend.market import market_context
-from backend.paper import cents, policy, sellable_quantity
-from backend.paper_agent import Plan, propose
+from backend.paper_risk import LIVE_VERSION, cents
+from backend.paper_agent import PROMPT_VERSION, propose
+from backend.paper_benchmark import update_benchmark
 from backend.store import encode
 from backend.paper_watch import affordable_symbols, update_watch_prices, pending_symbols
 from backend.prices import normalize_frame
@@ -43,10 +44,14 @@ class LiveSessions:
         through = ctx['expected_session']
         if ctx['phase']=='closing':
             due = pending_symbols(snapshot, through)
-            if snapshot['last_session']==through and not due:return 'already-complete'
+            if snapshot['last_session']==through and not due:
+                update_benchmark(p, {})
+                return 'already-complete'
             raw = self.raw(symbols | due)
             update_watch_prices(p, raw, through)
-            return 'settled' if p.settle(raw,through) else 'incomplete'
+            settled = p.settle(raw, through)
+            update_benchmark(p, raw)
+            return 'settled' if settled else 'incomplete'
         if ctx['phase']!='intraday' or not snapshot['enabled']:return 'closed'
         key=(ctx['today'],tuple(sorted(symbols)),tuple(sorted(snapshot['positions'])))
         if self.ready!=key:
@@ -134,15 +139,21 @@ def live_tick(paper, *, lots, checked, quote_fetch=fetch_quotes, monitor_only=Fa
         eligible={sym:q for sym,q in quotes.items() if sym in checked and sym in lots and lots[sym]>0}
         if not eligible:
             s['message']='暂无通过行情与交易单位校验的股票。';return 'no-tradable'
-        if live['baseline']:
-            trigger = any(abs(q['price'] / live['baseline'].get(sym, q['price']) - 1) >= .02
-                          for sym, q in eligible.items())
-        else:
-            trigger = any(abs(q['change_pct']) >= 2 for q in eligible.values())
+        changes = {}
+        for sym, q in eligible.items():
+            if live['baseline']:
+                ref = live['baseline'].get(sym, q['price'])
+                change = (q['price'] / ref - 1) * 100
+            else:
+                change = q['change_pct']
+            if abs(change) >= 2:
+                changes[sym] = round(change, 4)
+        trigger = {'kind': 'since_decision' if live['baseline'] else 'since_prior_close',
+                   'threshold_pct': 2, 'changes_pct': changes}
         if live['attempts'] >= 3:
             s['message'] = '本日已完成 3 轮决策，继续监测行情。'
             return 'observed'
-        if not trigger:
+        if not changes:
             s['message'] = '已检查行情，本轮未达到 2% 变动条件。'
             return 'observed'
         if live['last_attempt'] and (now-datetime.fromisoformat(live['last_attempt'])).total_seconds()<1800:
@@ -153,41 +164,33 @@ def live_tick(paper, *, lots, checked, quote_fetch=fetch_quotes, monitor_only=Fa
         if paper.agent is propose and not os.environ.get('DEEPSEEK_API_KEY'):
             s['message']='盘中监测已运行，缺少模型密钥，无法生成交易方案。';return 'missing-model-secret'
         data={}
-        for sym,q in eligible.items():
+        # A holding without completed research or a verified lot still needs an
+        # explicit review. Its quote is usable for valuation only.
+        for sym in sorted(set(eligible) | set(s['positions'])):
+            q = quotes[sym]
             saved=paper.store.snapshot(sym,ctx['expected_session']) or {}
-            if saved.get('data_date')!=ctx['expected_session'] or not saved.get('complete'):
+            if saved.get('data_date') != ctx['expected_session'] or not saved.get('complete'):
+                saved = {}
+            special = market == 'A' and ('ST' in q['name'].upper() or sym.startswith('689'))
+            tradable = bool(saved and sym in eligible and not special)
+            if not tradable and sym not in s['positions']:
                 continue
-            if market=='A' and ('ST' in q['name'].upper() or sym.startswith('689')):
-                continue
-            data[sym]={'symbol':sym,'name':q['name'],'tradable':True,'raw_close':q['price'],'lot':lots[sym],
+            data[sym]={'symbol':sym,'name':q['name'],'tradable':tradable,'live_price':q['price'],'lot':lots.get(sym,0),
+                'prior_close': q.get('previous_close'), 'at_limit': bool(q.get('at_limit')),
                 'quote_at':q['at'],'quote_volume':q['volume'],'quote_change_pct':q['change_pct'],'price_source':'腾讯证券 · 盘中报价',
-                'research_date':saved['data_date'],'analysis':saved.get('analysis'),'news':((saved.get('fundamentals') or {}).get('news') or [])[:6]}
-        if not data:
+                'research_date':saved.get('data_date'),'prior_day_analysis':saved.get('analysis'),'news':((saved.get('fundamentals') or {}).get('news') or [])[:6]}
+        if not any(stock['tradable'] for stock in data.values()):
             s['message']='盘中报价已更新，等待上一交易日的已完成研究资料。';return 'no-research'
         live['last_attempt'] = now.isoformat()
         baseline = {sym: q['price'] for sym, q in eligible.items()}
         affordable = affordable_symbols(s, data, market) - {sym for sym, q in eligible.items() if q.get('at_limit')}
-        record={'id':uuid.uuid4().hex,'session':day,'created_at':now.isoformat(),'version':'paper-live-v1',
+        record={'id':uuid.uuid4().hex,'session':day,'created_at':now.isoformat(),'version':LIVE_VERSION,
+                'prompt_version':PROMPT_VERSION,'trigger':trigger,
                 'execution':'intraday','trace':[],'evidence':data,'plan':None}
         db.execute('INSERT INTO paper_decisions VALUES(?,?,?,?)',(record['id'],day,'running',encode(record)))
     try:
         current=paper.snapshot()
-        positions = {
-            symbol: {**{k: v for k, v in pos.items() if k not in ('locked_quantity', 'locked_on')},
-                     'sellable_quantity': sellable_quantity(pos, day, market)}
-            for symbol, pos in current['positions'].items()
-        }
-        rules={**policy(market),'execution':'决策完成后五分钟内，按后续有新增成交量的新报价加滑点模拟成交。'}
-        context={'market':market,'currency':current['currency'],'session':day,'cutoff':now.isoformat(),
-                'cash':current['cash_cents']/100,'positions':positions,'policy':rules,'recent_reviews':current['reviews'][-5:],
-                'stocks':[{**{k:v[k] for k in ('symbol','name','tradable','raw_close','lot','quote_change_pct')},
-                           'one_lot_cost':round(v['raw_close'] * v['lot'], 2),
-                           'one_lot_pct_of_equity':round(v['raw_close'] * v['lot'] * 10000 / current['equity_cents'], 2),
-                           'can_buy_one_lot':v['symbol'] in affordable} for v in data.values()]}
-        answer=paper.agent(context,data,paper.research.config['llm']['model'])
-        plan=Plan.model_validate(answer['plan']).model_dump()
-        if len(set(a['symbol'] for a in plan['actions']))!=len(plan['actions']):raise ValueError('重复股票')
-        record.update(plan=plan,trace=answer['trace'],model=answer['model'])
+        paper.request_plan(record, current)
         paper.commit_plan(record,data,generation,live=True,baseline=baseline,affordable=affordable)
         return 'decided'
     except Exception as exc:

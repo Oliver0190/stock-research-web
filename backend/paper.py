@@ -2,7 +2,7 @@
 
 All money is integer cents. Network/model calls happen outside SQLite transactions.
 Decisions are frozen before the next eligible open; fills are accounted for only
-once its daily bar is available. Corporate actions fail closed in this first version.
+once its daily bar is available. Corporate actions require explicit reconciliation.
 """
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,89 +12,22 @@ from functools import partial
 import json
 import os
 import threading
+from time import monotonic
 import uuid
 
 from backend.market import calendar, market_context
-from backend.paper_agent import Plan, propose
+from backend.paper_dividends import confirmation, reconcile_actions
+from backend.paper_agent import PROMPT_VERSION, Plan, check_plan, propose
+from backend.paper_context import build_agent_context, plan_error
+from backend.paper_benchmark import capital_factors, update_benchmark
+from backend.paper_risk import (LIVE_VERSION, VERSION, cents, contributed_cents, contributions_through,
+                                fee, policy, position_value, quantity_ok, reference_price,
+                                reserve_buy, sellable_quantity, validate_action, validate_order)
 from backend.prices import normalize_frame
 from backend.service import isolated_fetch
 from backend.store import encode
 
 INITIAL = 10_000_000
-VERSION = "paper-v1"
-
-
-def cents(value):
-    return int((Decimal(str(value)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-
-
-def position_value(position):
-    return cents(Decimal(str(position["mark_price"])) * position["quantity"])
-
-
-def contributions_through(state, cutoff=None):
-    return [entry for entry in state.get('contributions', [])
-            if cutoff is None or datetime.fromisoformat(entry['at']) <= cutoff]
-
-
-def contributed_cents(state, cutoff=None):
-    return state['initial_cents'] + sum(entry['amount_cents'] for entry in contributions_through(state, cutoff))
-
-
-def fee(notional, market):
-    return max(500, int((Decimal(notional) * (Decimal(".002") if market == "HK" else Decimal(".001")))
-                       .quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
-
-
-def policy(market):
-    return {"version": VERSION, "max_position_pct": 20, "max_exposure_pct": 80, "max_positions": 5,
-            "fee_bps": 20 if market == "HK" else 10, "min_fee": 5,
-            "slippage_bps": 10 if market == "HK" else 5, "max_open_gap_pct": 3,
-            "execution": "下一交易日开盘价加滑点；收盘日线到齐后记账。订单只在该日有效。",
-            "limitations": "费用为每边综合模拟成本，非券商实际报价。无盘口排队、冲击成本或实盘保证；分红、拆并股触发暂停核对。"}
-
-
-def quantity_ok(symbol, quantity, lot, market):
-    if market == "A" and symbol.startswith("688"):
-        return quantity >= 200
-    return lot > 0 and quantity % lot == 0
-
-
-def sellable_quantity(position, day, market):
-    if market != 'A':
-        return position['quantity']
-    if position['opened_on'] == day:
-        return 0
-    locked = position.get('locked_quantity', 0) if position.get('locked_on') == day else 0
-    return position['quantity'] - locked
-
-
-def validate_action(action, account, available, market):
-    symbol, qty = action["symbol"], action["quantity"]
-    data = available.get(symbol)
-    if not data or not data.get("tradable"):
-        return "资料或交易单位未核验，不能交易"
-    if not quantity_ok(symbol, qty, data["lot"], market):
-        return "数量不符合该股票的交易单位"
-    position = account["positions"].get(symbol)
-    if action["side"] == "sell":
-        if not position or position["quantity"] < qty:
-            return "可卖持仓不足，禁止做空"
-        return None
-    value = cents(Decimal(str(data["raw_close"])) * qty)
-    holding = sum(position_value(p) for p in account["positions"].values())
-    equity = account["cash_cents"] + holding
-    current = position_value(position) if position else 0
-    after_fees = equity - fee(value, market)
-    if current + value > after_fees * .20:
-        return "超过单只股票 20% 仓位上限"
-    if holding + value > after_fees * .80:
-        return "超过总仓位 80% 上限"
-    if not position and len(account["positions"]) >= 5:
-        return "持仓已达到 5 只上限"
-    if value + fee(value, market) > account["cash_cents"]:
-        return "可用虚拟现金不足"
-    return None
 
 
 class PaperService:
@@ -161,15 +94,18 @@ class PaperService:
             state = json.loads(db.execute("SELECT payload FROM paper_account WHERE id=1").fetchone()[0])
             decisions = [{**json.loads(r["payload"]), "status": r["status"]} for r in db.execute(
                 "SELECT * FROM paper_decisions ORDER BY rowid DESC LIMIT 100")]
-        for p in state["positions"].values():
+        for symbol, p in state["positions"].items():
             p["value_cents"] = position_value(p)
+            p['entry_conditions'] = [
+                {'date': order['fill_date'], 'invalidation': order['invalidation']}
+                for order in state['orders'] if order['symbol'] == symbol and order['side'] == 'buy'
+                and order['status'] == 'filled' and order.get('invalidation')
+                and order['fill_date'] >= p['opened_on']
+            ]
         exposure = sum(p["value_cents"] for p in state["positions"].values())
         equity = state["cash_cents"] + exposure
         # Each deposit purchases units at the account's prevailing valuation.
-        factors = [1.0]
-        for entry in state.get('contributions', []):
-            before = entry['equity_before_cents']
-            factors.append(factors[-1] * (before / (before + entry['amount_cents'])))
+        factors = capital_factors(state)
         principal = contributed_cents(state)
         peak, drawdown = state['initial_cents'], 0
         for point in state["equity"]:
@@ -179,10 +115,12 @@ class PaperService:
         # Large tool results stay durable in SQLite and are fetched only for a particular decision.
         for decision in decisions:
             decision.pop("evidence", None)
+            decision.pop("context", None)
             decision["trace"] = [{k: t.get(k) for k in ("tool", "symbol")} for t in decision.get("trace", [])]
         rules=policy(self.market)
+        rules['prompt_version'] = PROMPT_VERSION
         if self.live_sessions:
-            rules.update(version='paper-live-v1',execution='交易时段每分钟轮询。等决策后的新报价和新增成交量，五分钟未满足条件则到期。')
+            rules.update(version=LIVE_VERSION,execution='交易时段每分钟轮询。等决策后的新报价和新增成交量，五分钟未满足条件则到期。')
         return {**state, 'intraday': self.live_sessions is not None, "orders": state["orders"][-100:], "reviews": state["reviews"][-100:],
                 "decisions": decisions, "running": self.running, "policy": rules,
                 "ai_available": bool(os.environ.get("DEEPSEEK_API_KEY")), "equity_cents": equity,
@@ -251,6 +189,10 @@ class PaperService:
 
     def cycle(self):
         ctx = market_context(self.clock(), self.market)
+        book = self.snapshot()
+        if book['blocked']:
+            self.recover_dividends(ctx['expected_session'], book.get('confirmed_dividends', {}))
+            return
         if self.live_sessions is not None:
             return self.live_sessions.tick(ctx)
         if ctx["phase"] not in {"closing", "holiday"}:
@@ -283,6 +225,7 @@ class PaperService:
                     errors[symbol] = "未取得已核验的最新成交行情"
         if not self.settle(quotes, session):
             return
+        update_benchmark(self, quotes)
         current = self.snapshot()
         if not current["enabled"] or self.stop.is_set():
             return
@@ -323,6 +266,7 @@ class PaperService:
         identifier, now = uuid.uuid4().hex, self.clock().isoformat(timespec="seconds")
         record = {"id": identifier, "session": session, "created_at": now, "version": VERSION,
                   "evidence": evidence, "trace": [], "plan": None}
+        record.update(prompt_version=PROMPT_VERSION, trigger={'kind': 'daily_close', 'session': session})
         with self.transaction() as (state, db):
             if not state["enabled"] or state["generation"] != current["generation"]:
                 return
@@ -331,21 +275,33 @@ class PaperService:
             db.execute("INSERT INTO paper_decisions VALUES(?,?,?,?)", (identifier, session, "running", encode(record)))
             state["message"] = "正在读取个股资料并形成模拟方案。"
         try:
-            context = {"market": self.market, "currency": current["currency"], "cutoff": now, "session": session,
-                       "cash": current["cash_cents"] / 100, "positions": current["positions"], "policy": policy(self.market),
-                       "recent_reviews": current["reviews"][-5:],
-                       "stocks": [{k: v[k] for k in ("symbol", "name", "tradable", "raw_close", "lot", "availability")} for v in evidence.values()]}
-            answer = self.agent(context, evidence, self.research.config.get("llm", {}).get("model", "deepseek-chat"))
-            plan = Plan.model_validate(answer["plan"]).model_dump()
-            if len({a["symbol"] for a in plan["actions"]}) != len(plan["actions"]):
-                raise ValueError("同一只股票不能重复下单")
-            record.update(plan=plan, trace=answer.get("trace", []), model=answer.get("model", "unknown"))
+            self.request_plan(record, current)
             self.commit_plan(record, evidence, current["generation"])
         except Exception as error:
             record["error"] = str(error) if isinstance(error, ValueError) else "模型服务暂不可用，本轮未下单"
             with self.transaction() as (state, db):
                 db.execute("UPDATE paper_decisions SET status='error',payload=? WHERE id=?", (encode(record), identifier))
                 state["message"] = record["error"]
+
+    def request_plan(self, record, current):
+        context, projected = build_agent_context(current, record['evidence'], record)
+        record['model'] = self.research.config.get('llm', {}).get('model', 'deepseek-chat')
+        record['usage'] = {'calls': []}
+        record['context'] = context
+        options = {}
+        if self.agent is propose:
+            options = {'audit': record, 'validate': partial(plan_error, state=current,
+                                                           evidence=record['evidence'], record=record)}
+        started = monotonic()
+        try:
+            answer = self.agent(context, projected, record['model'], **options)
+            plan = Plan.model_validate(answer['plan']).model_dump()
+            error = check_plan(plan, context['positions'])
+            if error:
+                raise ValueError(error)
+            record.update(plan=plan, trace=answer.get('trace', []), model=answer.get('model', record['model']))
+        finally:
+            record['usage']['elapsed_ms'] = round((monotonic() - started) * 1000)
 
     def commit_plan(self, record, evidence, generation, *, live=False, baseline=None, affordable=None):
         # Decide the next open after the model FINISHES, never backdate to a passed opening.
@@ -367,15 +323,13 @@ class PaperService:
             shadow = json.loads(encode(state))
             for action in record["plan"]["actions"]:
                 symbol, qty = action["symbol"], action["quantity"]
-                error = validate_action(action, shadow, evidence, self.market)
-                if live and any(o['status']=='pending' for o in state['orders'] if o['symbol']==symbol):
-                    error = '该股票已有待成交订单'
+                error = validate_order(action, shadow, evidence, self.market, eligible, live)
                 detail = evidence.get(symbol, {})
                 if live and detail.get('quote_at') and (now-datetime.fromisoformat(detail['quote_at'])).total_seconds()>90:
                     error='模型完成时参考报价已过期，本次不下单'
                 order = {**action, "id": uuid.uuid4().hex, "decision_id": record["id"], "created_at": now.isoformat(),
                          "eligible_session": eligible, "name": detail.get("name", symbol),
-                         "reference": detail.get("raw_close"), "lot": detail.get("lot", 0),
+                         "reference": reference_price(detail), "lot": detail.get("lot", 0),
                          "status": "rejected" if error else "pending", "result": error or "等待下一交易日开盘日线"}
                 if live:
                     order.update(execution='intraday', expires_at=(now+timedelta(minutes=5)).isoformat(),
@@ -383,12 +337,9 @@ class PaperService:
                                  result=error or '等待决策完成后的新报价')
                 state["orders"].append(order)
                 if not error:
-                    value = cents(Decimal(str(detail["raw_close"])) * qty)
-                    if action["side"] == "buy":
-                        shadow["cash_cents"] -= value + fee(value, self.market)
-                        p = shadow["positions"].setdefault(symbol, {"quantity": 0, "mark_price": detail["raw_close"]})
-                        p["quantity"] += qty
-                    # Do not pre-spend expected sell proceeds before a sale actually fills.
+                    reserve_buy(shadow, action, evidence, self.market)
+            for check in record['plan'].get('position_checks', []):
+                state['positions'][check['symbol']]['last_check'] = {**check, 'at': record['created_at']}
             if live and baseline is not None:
                 live_state = state['live']
                 live_state['attempts'] += 1
@@ -400,9 +351,24 @@ class PaperService:
             if live and record['plan']['actions']:
                 state['message'] = '盘中方案已保存，合规订单等待后续新报价。'
 
-    def settle(self, quotes, through):
+    def confirm_dividend(self, key, amount_cents):
+        with self.transaction() as (state, _):
+            event = confirmation(state, key, amount_cents)
+            state.setdefault('confirmed_dividends', {})[key] = event
+        return self.start()
+
+    def recover_dividends(self, through, confirmations):
+        from backend.paper_live import LiveSessions
+        before = self.snapshot()
+        if not before['blocked'] or not before['last_session'] or before['last_session'] >= through:
+            return
+        quotes = LiveSessions(self).raw(set(before['positions']) | set(self.research.watch_items()))
+        self.settle(quotes, through, confirmations=confirmations)
+        update_benchmark(self, quotes)
+
+    def settle(self, quotes, through, *, confirmations=None):
         with self.transaction() as (state, db):
-            if state["blocked"]:
+            if state["blocked"] and confirmations is None:
                 return False
             if state["last_session"] is None:
                 state["last_session"] = through
@@ -425,11 +391,7 @@ class PaperService:
                 if any(day not in lookup.get(s, {}) for s in state["positions"]):
                     state["message"] = f"{day} 持仓行情不完整，估值停留在上次成功日期。"
                     return False
-                if any(lookup[s][day].get("dividend", 0) or lookup[s][day].get("split", 0) for s in state["positions"]):
-                    state.update(blocked=True, enabled=False, message=f"{day} 检测到持仓分红或拆并股，已暂停，账本等待公司行动核对。")
-                    for order in state["orders"]:
-                        if order["status"] == "pending":
-                            order.update(status="cancelled", result="公司行动待核对")
+                if not reconcile_actions(state, lookup, day, confirmations or {}):
                     return False
                 # Risk checks use opening marks, never the same day's close.
                 for symbol, p in state["positions"].items():
@@ -522,7 +484,7 @@ class PaperService:
             for action in record["plan"]["actions"]:
                 symbol = action["symbol"]
                 bar = lookup.get(symbol, {}).get(end)
-                ref = record["evidence"].get(symbol, {}).get("raw_close")
+                ref = reference_price(record["evidence"].get(symbol, {}))
                 actions = any(r.get("split") or r.get("dividend") for d, r in lookup.get(symbol, {}).items() if record["session"] < d <= end)
                 if bar and ref and not actions:
                     change = (bar["close"] / ref - 1) * 100

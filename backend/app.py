@@ -40,6 +40,11 @@ class PaperControlRequest(BaseModel):
     enabled: bool
 
 
+class DividendRequest(BaseModel):
+    key: str = Field(pattern=r"^\d{5,6}:\d{4}-\d{2}-\d{2}:cash_dividend$")
+    amount_cents: int = Field(strict=True, gt=0)
+
+
 def create_app(service=None, schedule=True, services=None):
     cloud_repo = configured_cloud() if service is None and services is None else None
     if service is None and services is None and database_path("HK").resolve() == database_path("A").resolve():
@@ -136,6 +141,15 @@ def create_app(service=None, schedule=True, services=None):
             return papers[market].dispatch('run')
         return {"started": papers[market].start()}
 
+    @app.post('/api/paper/dividend', status_code=202)
+    def confirm_dividend(body: DividendRequest, market: Market = 'HK'):
+        selected(market)
+        try:
+            started = papers[market].confirm_dividend(body.key, body.amount_cents)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+        return {'started': started, 'queued': bool(cloud_repo)}
+
     @app.post('/api/paper/sync-watchlist', status_code=202)
     def sync_cloud_watchlist(market: Market = 'HK'):
         research = selected(market)
@@ -197,7 +211,7 @@ def create_app(service=None, schedule=True, services=None):
             raise HTTPException(422, "时间必须含时区")
         through = body.through.astimezone(research.tz).isoformat(timespec="seconds")
         research.store.mark_read(symbol, datetime.now(research.tz).isoformat(timespec="seconds"), through, body.report_ids)
-        return {"ok": True}
+        return {"ok": True, "unread": research.store.unread_counts([symbol]).get(symbol, 0)}
 
     @app.get("/")
     def index():

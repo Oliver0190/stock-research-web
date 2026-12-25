@@ -77,6 +77,44 @@ class Store:
     def snapshots(self, symbols, date=None):
         return {symbol: self.snapshot(symbol, date) for symbol in symbols}
 
+    def unread_counts(self, symbols):
+        if not symbols:
+            return {}
+        placeholders = ','.join('?' for _ in symbols)
+        with self.connect() as db:
+            rows = db.execute(f"""SELECT symbol, COUNT(*) FROM reports
+                WHERE importance='important' AND read_at IS NULL AND symbol IN ({placeholders})
+                GROUP BY symbol""", list(symbols))
+            return dict(rows)
+
+    def overview_rows(self, symbols, date, day):
+        if not symbols:
+            return {}, []
+        placeholders = ','.join('?' for _ in symbols)
+        snapshots = {}
+        with self.connect() as db:
+            db.execute('BEGIN')
+            rows = db.execute(f"""SELECT symbol, trade_date, json_extract(payload,'$.complete') complete,
+                json_extract(payload,'$.analysis.kline.close') price,
+                json_extract(payload,'$.analysis.kline.pct_change') change_pct,
+                json_extract(payload,'$.analysis.indicators.ma.arrangement') trend,
+                json_extract(payload,'$.chart') chart
+                FROM snapshots JOIN (
+                    SELECT symbol, MAX(trade_date) AS trade_date FROM snapshots
+                    WHERE symbol IN ({placeholders}) AND trade_date <= ? GROUP BY symbol
+                ) USING(symbol, trade_date)""", [*symbols, date or '9999'])
+            for row in rows:
+                snapshots[row['symbol']] = {
+                    'data_date': row['trade_date'], 'complete': bool(row['complete']),
+                    'chart': json.loads(row['chart'] or '[]')[-30:],
+                    'analysis': {'kline': {'close': row['price'], 'pct_change': row['change_pct']},
+                                 'indicators': {'ma': {'arrangement': row['trend'] or '—'}}},
+                }
+            reports = db.execute(f"""SELECT id, symbol, report_date, data_date, kind, title, summary,
+                importance, engine, created_at, read_at FROM reports
+                WHERE report_date=? AND symbol IN ({placeholders}) ORDER BY created_at DESC""", [day, *symbols])
+            return snapshots, [dict(r) for r in reports]
+
     def report(self, report_id):
         with self.connect() as db:
             row = db.execute("SELECT * FROM reports WHERE id=?", (report_id,)).fetchone()

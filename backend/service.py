@@ -224,16 +224,19 @@ class ResearchService:
         day = date or ctx["today"]
         stocks, statuses = [], self.store.statuses()
         items = self.watch_items()
+        snapshots, daily = self.store.overview_rows(list(items), date, day)
+        counts = self.store.unread_counts(list(items))
+        summaries, important = {}, set()
+        for report in daily:
+            summaries.setdefault(report['symbol'], report['summary'])
+            if report['importance'] == 'important':
+                important.add(report['symbol'])
         for symbol, item in items.items():
-            snapshot = self.store.snapshot(symbol, date)
-            stock_reports = self.store.reports(symbol, day)
-            all_reports = self.store.reports(symbol)
-            stocks.append({**item, "snapshot": snapshot, "status": statuses.get(symbol),
-                           "summary": stock_reports[0]["summary"] if stock_reports else None,
-                           "unread": sum(r["importance"] == "important" and not r["read_at"] for r in all_reports),
-                           "important": any(r["importance"] == "important" for r in stock_reports)})
+            stocks.append({**item, "snapshot": snapshots.get(symbol), "status": statuses.get(symbol),
+                           "summary": summaries.get(symbol), "unread": counts.get(symbol, 0),
+                           "important": symbol in important})
         return {"stocks": stocks, "market": ctx, "selected_date": day, "dates": self.store.dates(symbols=list(items)),
-                "reports": self.store.reports(date=day, symbols=list(items)), "update": self.status(),
+                "reports": daily, "update": self.status(),
                 "ai_available": bool(os.environ.get("DEEPSEEK_API_KEY"))}
 
     def detail(self, symbol, date=None):

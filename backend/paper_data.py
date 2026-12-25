@@ -1,15 +1,46 @@
 """Paper execution data, deliberately separate from adjusted research charts."""
 from io import BytesIO
+from datetime import datetime, timedelta
 import math
 
 import pandas as pd
 import requests
 import yfinance as yf
 
-from backend.market import yahoo_symbol, instrument
+from backend.market import HK, yahoo_symbol, instrument
 from backend.prices import normalize_frame
 
 SECURITIES_URL = "https://www.hkex.com.hk/eng/services/trading/securities/securitieslists/ListOfSecurities.xlsx"
+
+
+def tencent_daily(code, start, end):
+    import akshare as ak
+    raw = ak.stock_zh_a_hist_tx(symbol=code, start_date=start.replace('-', ''), end_date=end.replace('-', ''),
+                                adjust='', timeout=12)
+    if 'volume' not in raw and 'amount' in raw:
+        raw['volume'] = pd.to_numeric(raw['amount']) * (1 if code.startswith('sh688') else 100)
+    frame = normalize_frame(raw)
+    last = frame.iloc[-1]
+    if last.date.strftime('%Y-%m-%d') >= end:
+        return frame
+    # The year-range data can lag the latest Tencent daily bar. Require an overlapping close.
+    try:
+        response = requests.get('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get',
+                                params={'param': f'{code},day,,,60,'}, timeout=7)
+        response.raise_for_status()
+        raw_days = response.json()['data'][code]['day']
+        tail = pd.DataFrame([row[:6] for row in raw_days],
+                            columns=['date', 'open', 'close', 'high', 'low', 'volume'])
+        tail = normalize_frame(tail)
+        overlap = tail[tail.date == last.date]
+        if len(overlap) == 1 and overlap.iloc[0].close == last.close:
+            new = tail[(tail.date > last.date) & (tail.date <= pd.Timestamp(end))].copy()
+            if not code.startswith('sh688'):
+                new['volume'] *= 100
+            return normalize_frame(pd.concat([frame, new], ignore_index=True))
+    except (requests.RequestException, ValueError, KeyError, TypeError, IndexError):
+        pass  # The caller checks the date and defers settlement on incomplete coverage.
+    return frame
 
 
 def board_lots():
@@ -51,13 +82,8 @@ def execution_data(symbol, market):
     if market == "A":
         # Yahoo A-share OHLC can have incompatible historical adjustments. Tencent's
         # explicit unadjusted series supplies prices; Yahoo supplies action flags only.
-        import akshare as ak
-        raw = ak.stock_zh_a_hist_tx(symbol=instrument(symbol, market)["exchange"].lower() + symbol,
-            start_date=rows[0]["date"].replace("-", ""), end_date=rows[-1]["date"].replace("-", ""),
-            adjust="", timeout=12)
-        if "volume" not in raw and "amount" in raw:
-            raw["volume"] = pd.to_numeric(raw["amount"]) * (1 if symbol.startswith("688") else 100)
-        verified = normalize_frame(raw)
+        code = instrument(symbol, market)["exchange"].lower() + symbol
+        verified = tencent_daily(code, rows[0]["date"], rows[-1]["date"])
         actions = {r["date"]: {k:r[k] for k in ("dividend", "split")} for r in rows}
         rows = []
         for row in verified.to_dict("records"):
@@ -68,3 +94,26 @@ def execution_data(symbol, market):
         source = "腾讯证券 · 不复权；Yahoo Finance 公司行动"
     normalize_frame(rows)
     return {"rows": rows, "currency": currency, "source": source, "latest_actions": latest_actions}
+
+
+def index_closes(market):
+    if market == 'A':
+        today = datetime.now(HK).date()
+        frame = tencent_daily('sh000300', (today - timedelta(days=365)).isoformat(), today.isoformat())
+        return {'closes': {str(day)[:10]: float(value) for day, value in zip(frame.date, frame.close)}}
+    frame = yf.Ticker('^HSI').history(period='1y', auto_adjust=False, timeout=12)
+    return {'closes': {str(day.date()): float(value) for day, value in frame.Close.items()}}
+
+
+def comparison_data(symbol, market):
+    if market == 'A':
+        return execution_data(symbol, market)
+    # A missing intraday high/low must not disqualify a verified benchmark close.
+    # These rows have no executable open and are never supplied to the order engine.
+    ticker = yf.Ticker(yahoo_symbol(symbol, market))
+    frame = ticker.history(period='1y', auto_adjust=False, actions=True, timeout=12)
+    if ticker.fast_info.get('currency') != 'HKD':
+        raise ValueError('基准币种未核验')
+    return {'currency': 'HKD', 'rows': [
+        {'date': str(day.date()), 'close': float(row['Close']), 'dividend': float(row['Dividends']),
+         'split': float(row['Stock Splits'])} for day, row in frame.iterrows()]}
