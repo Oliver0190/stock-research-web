@@ -101,6 +101,24 @@ class V2Tests(unittest.TestCase):
         self.assertEqual(s['decisions'][0]['usage']['total_tokens'],45)
         self.assertNotIn('last_check', s['positions']['02628'])
 
+    def test_close_mode_uses_the_same_lot_validator_and_preloaded_checks(self):
+        action = {'symbol':'02628','side':'sell','quantity':500,'reason':'此前的持仓条件已经发生改变',
+                  'invalidation':'若报价不连续则取消'}
+        record = {'session':'2026-11-27','created_at':self.now.isoformat(),'trigger':{'kind':'daily_close'},
+                  'evidence':{'02628':{'name':'样本','symbol':'02628','tradable':True,
+                                      'lot':1000,'raw_close':23.26}}, 'trace':[]}
+        valid = {**self.plan, 'actions':[{**action, 'quantity':1000}]}
+        with patch('backend.paper_agent._client') as client:
+            create = client.return_value.__enter__.return_value.chat.completions.create
+            create.side_effect = [answer({**self.plan, 'actions':[action]}), answer(valid)]
+            self.paper.request_plan(record, self.paper.snapshot())
+            messages = create.call_args.kwargs['messages']
+            self.assertNotIn('_cents', encode(messages))
+            self.assertEqual(json.loads(messages[-1]['content'])['02628']['sellable_qty'], 1000)
+        self.assertEqual(record['plan']['actions'][0]['quantity'], 1000)
+        self.assertEqual(record['context']['positions']['02628']['snapshot']['close_price'], 23.26)
+        self.assertEqual(record['usage']['total_tokens'], 30)
+
     def test_triggered_hold_requires_reason_and_daily_boundary(self):
         triggered = {**self.check, 'invalidation_triggered':True}
         plan = Plan.model_validate({**self.plan, 'position_checks':[triggered]}).model_dump()

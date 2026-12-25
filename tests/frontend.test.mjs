@@ -40,16 +40,18 @@ test('paper account shows independent cash and escapes model/evidence content', 
 test('v2 account renders aligned comparisons, confirmation and per-position checks', () => {
   const account = {market:'A',currency:'CNY',enabled:false,blocked:true,intraday:true,initial_cents:10000000,
     equity_cents:10000000,cash_cents:10000000,pnl_cents:0,return_pct:0,exposure_pct:0,max_drawdown_pct:0,
-    positions:{},orders:[],reviews:[],equity:[],policy:{fee_bps:10,min_fee:5,slippage_bps:5},
+    positions:{},orders:[],reviews:[],equity:[],policy:{fee_bps:10,min_fee:5,slippage_bps:5,prompt_version:'agent-v2.0'},
     pending_actions:{example:{symbol:'002222',quantity:100,kind:'cash_dividend',per_share:0.1,amount_cents:1000}},
     benchmark:{symbols:['002222'],points:[{date:'2026-12-16',agent:100,index:100,equal:100},
       {date:'2026-12-17',agent:100,index:101,equal:99}]},
     decisions:[{version:'paper-live-v2',prompt_version:'agent-v2.0',usage:{total_tokens:30,elapsed_ms:550,calls:[{},{}]},
       plan:{actions:[],position_checks:[{symbol:'002222',invalidation_triggered:true,note:'<script>',override_reason:'<img>'}]},
-      trace:[{tool:'submit_plan'}]}]};
+      trace:[{tool:'submit_plan'}]},{version:'paper-live-v1',plan:{summary:'观察',actions:[]}}]};
   const html = paperView(account,{stocks:[]});
   assert.equal(html.match(/class="chart-line comparison-/g)?.length,3);
   assert.match(html,/沪深 300/);
+  assert.match(html,/实验约定 \/ agent-v2.0/);
+  assert.match(html,/旧版决策和持仓也计入收益/);
   assert.match(html,/核对并确认分红/);
   assert.doesNotMatch(html,/NaN/);
   const log = paperView(account,{stocks:[]},'decisions');
