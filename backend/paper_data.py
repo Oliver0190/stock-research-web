@@ -7,40 +7,11 @@ import pandas as pd
 import requests
 import yfinance as yf
 
+from backend.data import tencent_daily
 from backend.market import HK, yahoo_symbol, instrument
 from backend.prices import normalize_frame
 
 SECURITIES_URL = "https://www.hkex.com.hk/eng/services/trading/securities/securitieslists/ListOfSecurities.xlsx"
-
-
-def tencent_daily(code, start, end):
-    import akshare as ak
-    raw = ak.stock_zh_a_hist_tx(symbol=code, start_date=start.replace('-', ''), end_date=end.replace('-', ''),
-                                adjust='', timeout=12)
-    if 'volume' not in raw and 'amount' in raw:
-        raw['volume'] = pd.to_numeric(raw['amount']) * (1 if code.startswith('sh688') else 100)
-    frame = normalize_frame(raw)
-    last = frame.iloc[-1]
-    if last.date.strftime('%Y-%m-%d') >= end:
-        return frame
-    # The year-range data can lag the latest Tencent daily bar. Require an overlapping close.
-    try:
-        response = requests.get('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get',
-                                params={'param': f'{code},day,,,60,'}, timeout=7)
-        response.raise_for_status()
-        raw_days = response.json()['data'][code]['day']
-        tail = pd.DataFrame([row[:6] for row in raw_days],
-                            columns=['date', 'open', 'close', 'high', 'low', 'volume'])
-        tail = normalize_frame(tail)
-        overlap = tail[tail.date == last.date]
-        if len(overlap) == 1 and overlap.iloc[0].close == last.close:
-            new = tail[(tail.date > last.date) & (tail.date <= pd.Timestamp(end))].copy()
-            if not code.startswith('sh688'):
-                new['volume'] *= 100
-            return normalize_frame(pd.concat([frame, new], ignore_index=True))
-    except (requests.RequestException, ValueError, KeyError, TypeError, IndexError):
-        pass  # The caller checks the date and defers settlement on incomplete coverage.
-    return frame
 
 
 def board_lots():

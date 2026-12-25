@@ -64,6 +64,25 @@ class MarketRulesTests(unittest.TestCase):
             self.assertEqual(data._fetch_tencent('000977',30).iloc[0]['volume'],100000)
             self.assertEqual(data._fetch_tencent('688008',30).iloc[0]['volume'],1000)
 
+    def test_tencent_tail_requires_same_adjustment_and_two_overlapping_bars(self):
+        raw = pd.DataFrame([{'date':d,'open':10,'high':11,'low':9,'close':10.5,'amount':1000}
+                            for d in ['2026-09-08','2026-09-09']])
+        recent = [[d,10,10.5,11,9,1000] for d in ['2026-09-08','2026-09-09','2026-09-10','2026-09-11']]
+        series = {'day':recent}
+        with patch('akshare.stock_zh_a_hist_tx',return_value=raw), patch('backend.data.requests.get') as get:
+            get.return_value.json.return_value = {'data':{'sz002594':series}}
+            def bars(adjusted=True):
+                return data.tencent_daily('sz002594','2026-09-08','2026-09-10',adjusted=adjusted)
+            self.assertEqual(len(bars()), 2)
+            self.assertEqual(len(bars(False)), 3)
+            series['qfqday'] = recent
+            result = bars()
+            self.assertEqual(len(result), 3)
+            self.assertEqual(result.iloc[-1]['volume'], 100000)
+            self.assertEqual(str(result.iloc[-1]['date'])[:10], '2026-09-10')
+            recent[0][2] = 10.3
+            self.assertEqual(len(bars()), 2)
+
     def test_a_financial_values_keep_base_units_and_cumulative_period(self):
         records = financial_records(pd.DataFrame([{'REPORT_DATE':'2026-06-30','TOTAL_OPERATE_INCOME':120000000,'PARENT_NETPROFIT':15000000}]))
         self.assertEqual(records['currency'],'CNY')

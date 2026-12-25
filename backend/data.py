@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 import requests
 
-from backend.market import yahoo_symbol, instrument
+from backend.market import HK, yahoo_symbol, instrument
 from backend.prices import normalize_frame
 
 
@@ -106,22 +106,52 @@ def _fetch_akshare(symbol: str, lookback_days: int, market="HK") -> pd.DataFrame
 
 
 def _fetch_tencent(symbol: str, lookback_days: int, market="A") -> pd.DataFrame:
-    import akshare as ak
     if market != "A":
         raise ValueError("腾讯适配器仅用于沪深 A 股")
-    end = datetime.now()
+    end = datetime.now(HK).date()
     start = end - timedelta(days=lookback_days + 30)
     code = instrument(symbol, market)["exchange"].lower() + symbol
-    frame = ak.stock_zh_a_hist_tx(symbol=code, start_date=start.strftime("%Y%m%d"),
-                                end_date=end.strftime("%Y%m%d"), adjust="qfq", timeout=12)
+    frame = tencent_daily(code, start.isoformat(), end.isoformat(), adjusted=True)
+    return frame.tail(lookback_days).reset_index(drop=True)
+
+
+def tencent_daily(code, start, end, *, adjusted=False):
+    """Append recent Tencent bars only when the same adjustment series overlaps."""
+    import akshare as ak
+    adjust = 'qfq' if adjusted else ''
+    frame = ak.stock_zh_a_hist_tx(symbol=code, start_date=start.replace('-', ''),
+                                end_date=end.replace('-', ''), adjust=adjust, timeout=12)
     if frame is None or frame.empty:
         raise RuntimeError("腾讯日线暂不可用")
     frame = frame.copy()
     if "volume" not in frame and "amount" in frame:
         # The pinned older AKShare labels volume as amount. Main/ChiNext are lots;
         # STAR is already shares, verified against matching completed Yahoo bars.
-        frame["volume"] = pd.to_numeric(frame["amount"]) * (1 if symbol.startswith("688") else 100)
-    return frame.tail(lookback_days).reset_index(drop=True)
+        frame["volume"] = pd.to_numeric(frame["amount"]) * (1 if code.startswith("sh688") else 100)
+    frame = normalize_frame(frame)
+    cutoff = pd.Timestamp(end)
+    if len(frame) < 2 or frame.iloc[-1].date >= cutoff:
+        return frame
+    try:
+        response = requests.get('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get',
+                                params={'param': f'{code},day,,,60,{adjust}'}, timeout=7)
+        response.raise_for_status()
+        # A missing qfqday must not silently fall back to unadjusted day bars.
+        days = response.json()['data'][code][adjust + 'day']
+        tail = pd.DataFrame([row[:6] for row in days],
+                            columns=['date', 'open', 'close', 'high', 'low', 'volume'])
+        tail = normalize_frame(tail)
+        if not code.startswith('sh688'):
+            tail['volume'] *= 100
+        last = frame.iloc[-1].date
+        overlap = tail[tail.date <= last].tail(2)
+        columns = ['date', 'open', 'high', 'low', 'close', 'volume']
+        if len(overlap) == 2 and (overlap[columns].to_numpy() == frame.tail(2)[columns].to_numpy()).all():
+            new = tail[(tail.date > last) & (tail.date <= cutoff)]
+            return normalize_frame(pd.concat([frame, new], ignore_index=True))
+    except (requests.RequestException, ValueError, KeyError, TypeError, IndexError):
+        pass  # Consumers require a dated observation; do not invent a fresh bar.
+    return frame
 
 
 def fetch_daily(symbol: str, lookback_days: int = 365, market="HK") -> pd.DataFrame:
